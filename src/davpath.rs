@@ -97,7 +97,7 @@ fn encode_path(src: &[u8]) -> Vec<u8> {
 // - merge consecutive slashes
 // - decode percent encoded bytes, fail on invalid encodings.
 // - process . and ..
-// - do not allow NUL or '/' in segments.
+// - do not allow NUL, '/' or '\' in segments, and no drive prefix ("C:").
 fn normalize_path(rp: &[u8]) -> Result<Vec<u8>, ParseError> {
     // must consist of printable ASCII
     if rp.iter().any(|&x| !(32..=126).contains(&x)) {
@@ -136,8 +136,12 @@ fn normalize_path(rp: &[u8]) -> Result<Vec<u8>, ParseError> {
                 v.pop();
             }
             s => {
-                // a decoded segment can contain any value except '/' or '\0'
-                if s.iter().any(|x| *x == 0 || *x == b'/') {
+                // a decoded segment can contain any value except '/', '\0' or '\',
+                // and must not start with a windows drive prefix ("C:").
+                if s.iter().any(|x| *x == 0 || *x == b'/' || *x == b'\\') {
+                    return Err(ParseError::InvalidPath);
+                }
+                if s.len() >= 2 && s[0].is_ascii_alphabetic() && s[1] == b':' {
                     return Err(ParseError::InvalidPath);
                 }
                 v.push(b"/");
@@ -462,5 +466,46 @@ mod tests {
             path.as_bytes(),
             b"/calendars/Admin (User)/event.ics".as_slice()
         );
+    }
+
+    #[test]
+    fn backslash_and_drive_prefix_segments_rejected() {
+        // a literal ".." sequence is caught by the existing dotdot handling,
+        // but percent-encoded backslash traversal must not bypass it: on
+        // windows/wasi '\' is a path separator and a drive prefix escapes
+        // the basedir when pushed onto a PathBuf.
+        for bad in [
+            "/..%5c..%5cWindows%5cwin.ini",
+            "/%5cWindows%5cwin.ini",
+            "/foo\\bar"
+        ] {
+            assert!(matches!(
+                DavPath::new(bad),
+                Err(super::ParseError::InvalidPath)
+            ));
+        }
+    }
+
+    #[test]
+    fn drive_prefix_segment_rejected() {
+        for bad in ["/C:%5csecret.txt", "/%43:secret.txt", "/D:secret.txt"] {
+            assert!(matches!(
+                DavPath::new(bad),
+                Err(super::ParseError::InvalidPath)
+            ));
+        }
+        // a leading letter is not a drive prefix unless directly followed by ':'
+        let p = DavPath::new("/12:30.txt/foo:bar").unwrap();
+        assert_eq!(p.as_bytes(), b"/12:30.txt/foo:bar");
+    }
+
+    #[test]
+    fn dotdot_rejection_unchanged() {
+        assert!(matches!(
+            DavPath::new("/../.."),
+            Err(super::ParseError::ForbiddenPath)
+        ));
+        let p = DavPath::new("/a/b/../c.txt").unwrap();
+        assert_eq!(p.as_bytes(), b"/a/c.txt");
     }
 }
