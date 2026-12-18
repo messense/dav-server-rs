@@ -477,7 +477,7 @@ mod tests {
         for bad in [
             "/..%5c..%5cWindows%5cwin.ini",
             "/%5cWindows%5cwin.ini",
-            "/foo\\bar"
+            "/foo\\bar",
         ] {
             assert!(matches!(
                 DavPath::new(bad),
