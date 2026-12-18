@@ -190,11 +190,11 @@ impl DavPath {
         let mut pfxlen = prefix.len();
         if prefix.ends_with(b"/") {
             pfxlen -= 1;
-            if path[pfxlen] != b'/' {
-                return Err(ParseError::PrefixMismatch);
-            }
         } else if path.len() == pfxlen {
             path.push(b'/');
+        }
+        if path.get(pfxlen) != Some(&b'/') {
+            return Err(ParseError::PrefixMismatch);
         }
         self.pfxlen = Some(pfxlen);
         Ok(())
@@ -239,10 +239,7 @@ impl DavPath {
 
     /// from request.uri
     pub fn from_uri(uri: &http::uri::Uri) -> Result<Self, ParseError> {
-        Ok(DavPath {
-            fullpath: uri.path().as_bytes().to_vec(),
-            pfxlen: None,
-        })
+        DavPath::from_uri_and_prefix(uri, "")
     }
 
     /// add a slash to the end of the path (if not already present).
@@ -472,11 +469,12 @@ mod tests {
     fn backslash_and_drive_prefix_segments_rejected() {
         // a literal ".." sequence is caught by the existing dotdot handling,
         // but percent-encoded backslash traversal must not bypass it: on
-        // windows/wasi '\' is a path separator and a drive prefix escapes
+        // windows '\' is a path separator and a drive prefix escapes
         // the basedir when pushed onto a PathBuf.
         for bad in [
             "/..%5c..%5cWindows%5cwin.ini",
             "/%5cWindows%5cwin.ini",
+            "/%5c%5cserver%5cshare%5cfile",
             "/foo\\bar",
         ] {
             assert!(matches!(
@@ -488,15 +486,68 @@ mod tests {
 
     #[test]
     fn drive_prefix_segment_rejected() {
-        for bad in ["/C:%5csecret.txt", "/%43:secret.txt", "/D:secret.txt"] {
+        for bad in [
+            "/C:%5csecret.txt",
+            "/C:/Windows/win.ini",
+            "/a/C:/Windows/win.ini",
+            "/%43:secret.txt",
+            "/D:secret.txt",
+        ] {
             assert!(matches!(
                 DavPath::new(bad),
                 Err(super::ParseError::InvalidPath)
             ));
         }
+        assert!(matches!(
+            DavPath::from_str_and_prefix("/dav/C:/Windows/win.ini", "/dav"),
+            Err(super::ParseError::InvalidPath)
+        ));
         // a leading letter is not a drive prefix unless directly followed by ':'
         let p = DavPath::new("/12:30.txt/foo:bar").unwrap();
         assert_eq!(p.as_bytes(), b"/12:30.txt/foo:bar");
+    }
+
+    #[test]
+    fn set_prefix_enforces_segment_boundary() {
+        assert!(matches!(
+            DavPath::from_str_and_prefix("/davx/etc/passwd", "/dav"),
+            Err(super::ParseError::PrefixMismatch)
+        ));
+        assert!(matches!(
+            DavPath::from_str_and_prefix("/davxC:/Windows/win.ini", "/dav"),
+            Err(super::ParseError::PrefixMismatch)
+        ));
+
+        let root = DavPath::from_str_and_prefix("/dav", "/dav").unwrap();
+        assert_eq!(root.as_bytes(), b"/");
+
+        let child = DavPath::from_str_and_prefix("/dav/file.txt", "/dav").unwrap();
+        assert_eq!(child.as_bytes(), b"/file.txt");
+
+        let child_slash = DavPath::from_str_and_prefix("/dav/file.txt", "/dav/").unwrap();
+        assert_eq!(child_slash.as_bytes(), b"/file.txt");
+    }
+
+    #[test]
+    fn from_uri_normalizes_and_validates_path() {
+        assert!(matches!(
+            DavPath::from_uri(&"/../secret".parse().unwrap()),
+            Err(super::ParseError::ForbiddenPath)
+        ));
+        assert!(matches!(
+            DavPath::from_uri(&"/..%5c..%5cWindows%5cwin.ini".parse().unwrap()),
+            Err(super::ParseError::InvalidPath)
+        ));
+        assert!(matches!(
+            DavPath::from_uri(&"/C:/Windows/win.ini".parse().unwrap()),
+            Err(super::ParseError::InvalidPath)
+        ));
+
+        let normalized = DavPath::from_uri(&"/a/b/../c.txt".parse().unwrap()).unwrap();
+        assert_eq!(normalized.as_bytes(), b"/a/c.txt");
+
+        let star = DavPath::from_uri(&"*".parse().unwrap()).unwrap();
+        assert!(star.is_star());
     }
 
     #[test]
