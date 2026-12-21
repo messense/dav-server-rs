@@ -49,14 +49,33 @@ checks][README_litmus] of the Webdav Litmus Test testsuite. That's all of the ba
 
 - In most implementations "proppatch" is not needed. If you do need it then specify the "proppatch" feature, otherwise only specify the features you need. The "proppatch" feature is on by default.
 
-The litmus test suite also has tests for RFC3744 "acl" and "principal",
-for which there is partial support: a filesystem backend can declare
-principal resources with `principal_metadata()`, and the `DAV:current-user-principal`
-(RFC5397), `DAV:principal-URL`, `DAV:owner` and `DAV:supported-privilege-set`
-live properties are generated. `DAV:current-user-privilege-set` is not
-advertised because there is no access control model that could provide an
-exact per-user privilege set. The ACL method is not supported, and neither
-are RFC5842 "bind" and RFC3253 "versioning".
+The litmus test suite also has tests for RFC3744 "acl" and "principal".
+Principal metadata and principal-related properties are supported. A guarded
+filesystem can opt into the ACL method and ACL properties by implementing the
+ACL hooks and reporting `supports_acl()`, or by wrapping a filesystem with
+`GuardedFileSystemWrapper` and a `GuardedFileSystemHooks` implementation. It must
+provide stored ACLs and effective per-user privileges; it may also provide ACL
+restrictions, inherited ACLs, and principal collections. Principal resources
+expose alternate URI and group membership properties. The handler enforces core
+ACL restrictions, checks privileges for core operations, and emits RFC-style
+privilege errors.
+Handlers exist for all four RFC 3744 principal reports:
+`acl-principal-prop-set`, `principal-match`, `principal-property-search`, and
+`principal-search-property-set`. The first uses internal PROPFIND requests;
+the other three use backend hooks to match principals and advertise searchable
+properties. Backend-specific ACL conflict checks and principal validation
+remain backend-dependent, so RFC3744 coverage is partial.
+
+A guarded filesystem can also opt into core DeltaV version-control operations
+by implementing the version hooks and reporting `supports_versioning()`.
+`VERSION-CONTROL`, `CHECKOUT`, `CHECKIN` and `UNCHECKOUT` preserve the working
+resource URL while the backend exposes immutable version URLs. The
+`expand-property` REPORT expands same-authority local DAV links. RFC3253 coverage
+remains partial; the `version-tree` report returns version names, comments,
+creator names, timestamps, resource types, history links, and version
+relationships, but workspaces, activities, baselines, and the complete report
+set are not implemented.
+RFC5842 "bind" is also not supported.
 
 The relevant parts of the HTTP RFCs are also implemented, such as the
 preconditions (If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since,

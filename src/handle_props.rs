@@ -1,12 +1,13 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(feature = "proppatch")]
 use std::convert::TryFrom;
 use std::io::{self, Cursor};
 use std::sync::LazyLock;
 
 use futures_util::{FutureExt, StreamExt, future::BoxFuture};
 use headers::HeaderMapExt;
-use http::{Request, Response, StatusCode};
+use http::{Request, Response, StatusCode, Uri};
 
 use crate::{DavOptionHide, xmltree_ext::*};
 use xml::EmitterConfig;
@@ -26,9 +27,10 @@ use crate::fs::*;
 use crate::handle_lock::{list_lockdiscovery, list_supportedlock};
 use crate::ls::*;
 use crate::util::MemBuffer;
+#[cfg(feature = "proppatch")]
+use crate::util::httpdate_to_systemtime;
 use crate::util::{
-    dav_xml_error, httpdate_to_systemtime, systemtime_to_httpdate,
-    systemtime_to_rfc3339_without_nanosecond,
+    dav_xml_error, systemtime_to_httpdate, systemtime_to_rfc3339_without_nanosecond,
 };
 use crate::{DavInner, DavResult};
 
@@ -239,6 +241,46 @@ struct StatusElement {
     element: Element,
 }
 
+enum VersionResourceKind {
+    Controlled,
+    History,
+    Version(DavVersion),
+}
+
+fn version_resource_kind(history: &DavVersionHistory, path: &DavPath) -> VersionResourceKind {
+    if dav_href_matches_path(&history.href, path) {
+        return VersionResourceKind::History;
+    }
+    if let Some(version) = history
+        .versions
+        .iter()
+        .find(|version| dav_href_matches_path(&version.href, path))
+    {
+        return VersionResourceKind::Version(version.clone());
+    }
+    VersionResourceKind::Controlled
+}
+
+fn dav_href_matches_path(href: &str, path: &DavPath) -> bool {
+    let Ok(uri) = href.parse::<Uri>() else {
+        return false;
+    };
+    let Ok(href_path) = DavPath::from_uri_and_prefix(&uri, path.prefix()) else {
+        return false;
+    };
+    let href_path = href_path.with_prefix().as_url_string();
+    let request_path = path.with_prefix().as_url_string();
+    trim_path_slash(&href_path) == trim_path_slash(&request_path)
+}
+
+fn trim_path_slash(path: &str) -> &str {
+    if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    }
+}
+
 pub(crate) struct PropWriter<C> {
     emitter: Emitter,
     tx: Option<Sender>,
@@ -331,7 +373,7 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
             };
         }
 
-        let (name, props) = match root {
+        let (name, mut props) = match root {
             None => ("allprop", Vec::new()),
             Some(mut elem) => {
                 // RFC 4918 names the element <include>; <includes> is still
@@ -354,6 +396,14 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                 }
             }
         };
+
+        if name == "propname" && is_principal {
+            props.extend(init_staticprop(&[
+                "D:alternate-URI-set",
+                "D:group-member-set",
+                "D:group-membership",
+            ]));
+        }
 
         trace!("propfind: type request: {name}");
 
@@ -439,6 +489,18 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                 let is_dir = meta.is_dir();
                 if is_dir {
                     npath.add_slash();
+                }
+                if !crate::handle_acl::has_privilege(
+                    self.fs.as_ref(),
+                    &npath,
+                    &self.credentials,
+                    &DavPrivilege::Read,
+                )
+                .await?
+                {
+                    propwriter.write_resource_status_response(&npath, StatusCode::FORBIDDEN)?;
+                    propwriter.flush().await?;
+                    continue;
                 }
                 // Let the backend flag directory entries as principal resources
                 // (RFC3744) so their PROPFIND response is generated accordingly.
@@ -838,6 +900,23 @@ impl<C: Clone + Send + Sync + 'static> PropWriter<C> {
             }
             props.append(&mut v);
         }
+        if fs.supports_acl() && name == "propname" {
+            props.extend(init_staticprop(&[
+                "D:acl",
+                "D:acl-restrictions",
+                "D:current-user-privilege-set",
+                "D:inherited-acl-set",
+                "D:owner",
+                "D:principal-collection-set",
+            ]));
+        }
+        if fs.supports_versioning() && (name == "allprop" || name == "propname") {
+            props.extend(init_staticprop(&[
+                "D:checked-in",
+                "D:checked-out",
+                "D:version-history",
+            ]));
+        }
 
         // check the prop namespaces to see what namespaces
         // we need to put in the preamble.
@@ -1084,43 +1163,22 @@ impl<C: Clone + Send + Sync + 'static> PropWriter<C> {
                     };
 
                 match prop.name.as_str() {
-                    #[cfg(feature = "caldav")]
-                    "supported-report-set" => {
-                        let mut ns: xmltree::Namespace = xmltree::Namespace::empty();
-                        ns.put("C".to_string(), NS_CALDAV_URI.to_string());
-
+                    "supported-report-set"
+                        if self.fs.supports_acl()
+                            || self.fs.supports_versioning()
+                            || cfg!(feature = "caldav")
+                            || cfg!(feature = "carddav") =>
+                    {
+                        if !docontent {
+                            return self.build_elem(false, pfx, prop, "");
+                        }
                         return Ok(StatusElement {
                             status: StatusCode::OK,
-                            element: Element {
-                                prefix: Some(pfx.to_string()),
-                                namespace: None,
-                                namespaces: Some(ns),
-                                name: "supported-report-set".to_string(),
-                                attributes: HashMap::new(),
-                                children: vec![
-                                    Element::new3(
-                                        pfx,
-                                        "supported-report",
-                                        vec![Element::new3(
-                                            pfx,
-                                            "report",
-                                            vec![Element::new3("C", "calendar-query", vec![])],
-                                        )],
-                                    ),
-                                    Element::new3(
-                                        pfx,
-                                        "supported-report",
-                                        vec![Element::new3(
-                                            pfx,
-                                            "report",
-                                            vec![Element::new3("C", "calendar-multiget", vec![])],
-                                        )],
-                                    ),
-                                ]
-                                .into_iter()
-                                .map(XMLNode::Element)
-                                .collect(),
-                            },
+                            element: create_supported_report_set(
+                                pfx,
+                                self.fs.supports_acl(),
+                                self.fs.supports_versioning(),
+                            ),
                         });
                     }
                     "creationdate" => {
@@ -1166,6 +1224,15 @@ impl<C: Clone + Send + Sync + 'static> PropWriter<C> {
                     }
                     "resourcetype" => {
                         let mut elem = prop.clone();
+                        let version_kind = if self.fs.supports_versioning() && docontent {
+                            match self.fs.version_history(path, &self.credentials).await {
+                                Ok(history) => Some(version_resource_kind(&history, path)),
+                                Err(FsError::NotFound) => None,
+                                Err(error) => return Err(error.into()),
+                            }
+                        } else {
+                            None
+                        };
                         if meta.is_dir() && docontent {
                             let dir = dav_elem(pfx, "collection");
                             elem.children.push(XMLNode::Element(dir));
@@ -1188,6 +1255,23 @@ impl<C: Clone + Send + Sync + 'static> PropWriter<C> {
                                 elem.children.push(XMLNode::Element(principal));
                             }
                         }
+                        match version_kind {
+                            Some(VersionResourceKind::Controlled) => {
+                                elem.children.push(XMLNode::Element(dav_elem(
+                                    pfx,
+                                    "version-controlled-configuration",
+                                )));
+                            }
+                            Some(VersionResourceKind::History) => {
+                                elem.children
+                                    .push(XMLNode::Element(dav_elem(pfx, "version-history")));
+                            }
+                            Some(VersionResourceKind::Version(_)) => {
+                                elem.children
+                                    .push(XMLNode::Element(dav_elem(pfx, "version")));
+                            }
+                            None => {}
+                        }
                         return Ok(StatusElement {
                             status: StatusCode::OK,
                             element: elem,
@@ -1208,6 +1292,29 @@ impl<C: Clone + Send + Sync + 'static> PropWriter<C> {
                                 element: elem,
                             });
                         }
+                    }
+                    "alternate-URI-set" | "group-member-set" | "group-membership"
+                        if is_principal =>
+                    {
+                        if !docontent {
+                            return self.build_elem(false, pfx, prop, "");
+                        }
+                        let hrefs = match prop.name.as_str() {
+                            "alternate-URI-set" => {
+                                self.fs.alternate_uri_set(path, &self.credentials).await?
+                            }
+                            "group-member-set" => {
+                                self.fs.group_member_set(path, &self.credentials).await?
+                            }
+                            "group-membership" => {
+                                self.fs.group_membership(path, &self.credentials).await?
+                            }
+                            _ => unreachable!(),
+                        };
+                        return Ok(StatusElement {
+                            status: StatusCode::OK,
+                            element: create_href_set(pfx, &prop.name, &hrefs),
+                        });
                     }
                     // RFC3744 section 4.3. Only exists on principal resources.
                     "principal-URL" if is_principal => {
@@ -1237,6 +1344,19 @@ impl<C: Clone + Send + Sync + 'static> PropWriter<C> {
                             element: elem,
                         });
                     }
+                    "owner" if self.fs.supports_acl() => {
+                        if let Some(owner) = self.fs.owner(path, &self.credentials).await? {
+                            if !docontent {
+                                return self.build_elem(false, pfx, prop, "");
+                            }
+                            let mut elem = prop.clone();
+                            elem.push_element(dav_elem(pfx, "href").text(owner));
+                            return Ok(StatusElement {
+                                status: StatusCode::OK,
+                                element: elem,
+                            });
+                        }
+                    }
                     // RFC3744 section 5.3. The set is static capability
                     // information about the resource, not a per-user claim.
                     "supported-privilege-set" => {
@@ -1246,6 +1366,187 @@ impl<C: Clone + Send + Sync + 'static> PropWriter<C> {
                         return Ok(StatusElement {
                             status: StatusCode::OK,
                             element: create_supported_privilege_set(pfx),
+                        });
+                    }
+                    "acl" if self.fs.supports_acl() => {
+                        if !crate::handle_acl::has_privilege(
+                            self.fs.as_ref(),
+                            path,
+                            &self.credentials,
+                            &DavPrivilege::ReadAcl,
+                        )
+                        .await?
+                        {
+                            return Ok(StatusElement {
+                                status: StatusCode::FORBIDDEN,
+                                element: prop.clone(),
+                            });
+                        }
+                        if !docontent {
+                            return self.build_elem(false, pfx, prop, "");
+                        }
+                        let acl = self.fs.get_acl(path, &self.credentials).await?;
+                        return Ok(StatusElement {
+                            status: StatusCode::OK,
+                            element: create_acl_element(pfx, &acl),
+                        });
+                    }
+                    "acl-restrictions" if self.fs.supports_acl() => {
+                        if !docontent {
+                            return self.build_elem(false, pfx, prop, "");
+                        }
+                        let restrictions =
+                            self.fs.acl_restrictions(path, &self.credentials).await?;
+                        return Ok(StatusElement {
+                            status: StatusCode::OK,
+                            element: create_acl_restrictions_element(pfx, &restrictions),
+                        });
+                    }
+                    "current-user-privilege-set" if self.fs.supports_acl() => {
+                        if !crate::handle_acl::has_privilege(
+                            self.fs.as_ref(),
+                            path,
+                            &self.credentials,
+                            &DavPrivilege::ReadCurrentUserPrivilegeSet,
+                        )
+                        .await?
+                        {
+                            return Ok(StatusElement {
+                                status: StatusCode::FORBIDDEN,
+                                element: prop.clone(),
+                            });
+                        }
+                        if !docontent {
+                            return self.build_elem(false, pfx, prop, "");
+                        }
+                        let privileges = self
+                            .fs
+                            .current_user_privileges(path, &self.credentials)
+                            .await?;
+                        return Ok(StatusElement {
+                            status: StatusCode::OK,
+                            element: create_current_user_privilege_set(pfx, &privileges),
+                        });
+                    }
+                    "inherited-acl-set" | "principal-collection-set" if self.fs.supports_acl() => {
+                        if !docontent {
+                            return self.build_elem(false, pfx, prop, "");
+                        }
+                        let hrefs = if prop.name == "inherited-acl-set" {
+                            self.fs.inherited_acl_set(path, &self.credentials).await?
+                        } else {
+                            self.fs
+                                .principal_collection_set(path, &self.credentials)
+                                .await?
+                        };
+                        return Ok(StatusElement {
+                            status: StatusCode::OK,
+                            element: create_href_set(pfx, &prop.name, &hrefs),
+                        });
+                    }
+                    "version-history"
+                    | "checked-in"
+                    | "checked-out"
+                    | "version-set"
+                    | "root-version"
+                    | "version-name"
+                    | "comment"
+                    | "creator-displayname"
+                    | "predecessor-set"
+                    | "successor-set"
+                        if self.fs.supports_versioning() =>
+                    {
+                        let history = match self.fs.version_history(path, &self.credentials).await {
+                            Ok(history) => history,
+                            Err(FsError::NotFound) => {
+                                return Ok(StatusElement {
+                                    status: StatusCode::NOT_FOUND,
+                                    element: prop.clone(),
+                                });
+                            }
+                            Err(error) => return Err(error.into()),
+                        };
+                        let element =
+                            match (prop.name.as_str(), version_resource_kind(&history, path)) {
+                                ("version-history", VersionResourceKind::Controlled)
+                                | ("version-history", VersionResourceKind::Version(_)) => {
+                                    Some(create_href_set(pfx, &prop.name, &[history.href.clone()]))
+                                }
+                                ("checked-in", VersionResourceKind::Controlled) => history
+                                    .checked_in
+                                    .as_ref()
+                                    .map(|href| create_href_set(pfx, &prop.name, &[href.clone()])),
+                                ("checked-out", VersionResourceKind::Controlled) => history
+                                    .checked_out
+                                    .as_ref()
+                                    .map(|href| create_href_set(pfx, &prop.name, &[href.clone()])),
+                                ("version-set", VersionResourceKind::History) => {
+                                    if history.versions.is_empty() {
+                                        return Err(FsError::GeneralFailure.into());
+                                    }
+                                    Some(create_href_set(
+                                        pfx,
+                                        &prop.name,
+                                        &history
+                                            .versions
+                                            .iter()
+                                            .map(|version| version.href.clone())
+                                            .collect::<Vec<_>>(),
+                                    ))
+                                }
+                                ("root-version", VersionResourceKind::History) => {
+                                    let roots = history
+                                        .versions
+                                        .iter()
+                                        .filter(|version| version.predecessors.is_empty())
+                                        .collect::<Vec<_>>();
+                                    if roots.len() != 1 {
+                                        return Err(FsError::GeneralFailure.into());
+                                    }
+                                    Some(create_href_set(pfx, &prop.name, &[roots[0].href.clone()]))
+                                }
+                                ("version-name", VersionResourceKind::Version(version)) => {
+                                    version.name.map(|value| create_text_property(prop, value))
+                                }
+                                ("comment", VersionResourceKind::Version(version)) => version
+                                    .comment
+                                    .map(|value| create_text_property(prop, value)),
+                                ("creator-displayname", VersionResourceKind::Version(version)) => {
+                                    version
+                                        .creator_displayname
+                                        .map(|value| create_text_property(prop, value))
+                                }
+                                ("predecessor-set", VersionResourceKind::Version(version)) => {
+                                    Some(create_href_set(pfx, &prop.name, &version.predecessors))
+                                }
+                                ("successor-set", VersionResourceKind::Version(version)) => {
+                                    let hrefs = history
+                                        .versions
+                                        .iter()
+                                        .filter(|successor| {
+                                            successor
+                                                .predecessors
+                                                .iter()
+                                                .any(|href| href == &version.href)
+                                        })
+                                        .map(|successor| successor.href.clone())
+                                        .collect::<Vec<_>>();
+                                    Some(create_href_set(pfx, &prop.name, &hrefs))
+                                }
+                                _ => None,
+                            };
+                        if let Some(element) = element {
+                            if !docontent {
+                                return self.build_elem(false, pfx, prop, "");
+                            }
+                            return Ok(StatusElement {
+                                status: StatusCode::OK,
+                                element,
+                            });
+                        }
+                        return Ok(StatusElement {
+                            status: StatusCode::NOT_FOUND,
+                            element: prop.clone(),
                         });
                     }
                     "supportedlock" => {
@@ -1622,6 +1923,22 @@ impl<C: Clone + Send + Sync + 'static> PropWriter<C> {
         Ok(())
     }
 
+    fn write_resource_status_response(
+        &mut self,
+        path: &DavPath,
+        status: StatusCode,
+    ) -> Result<(), DavError> {
+        self.start_dav("response")?;
+        dav_elem(&self.dav_pfx, "href")
+            .text(path.with_prefix().as_url_string())
+            .write_ev(&mut self.emitter)?;
+        dav_elem(&self.dav_pfx, "status")
+            .text(format!("HTTP/1.1 {status}"))
+            .write_ev(&mut self.emitter)?;
+        self.emitter.write(XmlWEvent::end_element())?;
+        Ok(())
+    }
+
     pub async fn flush(&mut self) -> DavResult<()> {
         let buffer = self.emitter.inner_mut().take();
         self.tx.as_mut().unwrap().send(buffer).await;
@@ -1844,20 +2161,273 @@ fn create_supported_privilege_set(pfx: &str) -> Element {
             )));
     }
 
-    // DAV:all is an aggregate privilege. Marking it abstract keeps clients
-    // from trying to grant it in an ACE (RFC3744 section 3.11).
+    write
+        .children
+        .push(XMLNode::Element(dav_supported_privilege(
+            pfx,
+            "write-acl",
+            "Write the access control list",
+            true,
+        )));
+
+    let mut read = dav_supported_privilege(pfx, "read", "Read any object", false);
+    for (name, description) in [
+        ("read-acl", "Read the access control list"),
+        (
+            "read-current-user-privilege-set",
+            "Read the current user's effective privileges",
+        ),
+    ] {
+        read.children.push(XMLNode::Element(dav_supported_privilege(
+            pfx,
+            name,
+            description,
+            true,
+        )));
+    }
+
+    // DAV:all is an aggregate privilege and is abstract.
     let mut all = dav_supported_privilege(pfx, "all", "Any operation", true);
+    all.children.push(XMLNode::Element(read));
+    all.children.push(XMLNode::Element(write));
     all.children.push(XMLNode::Element(dav_supported_privilege(
         pfx,
-        "read",
-        "Read any object",
+        "unlock",
+        "Unlock a resource",
         false,
     )));
-    all.children.push(XMLNode::Element(write));
 
     let mut e = dav_elem(pfx, "supported-privilege-set");
     e.children.push(XMLNode::Element(all));
     e
+}
+
+fn create_supported_report_set(
+    pfx: &str,
+    supports_acl: bool,
+    supports_versioning: bool,
+) -> Element {
+    let mut namespaces = Namespace::empty();
+    namespaces.put(pfx.to_string(), NS_DAV_URI.to_string());
+    #[cfg(feature = "caldav")]
+    namespaces.put("C".to_string(), NS_CALDAV_URI.to_string());
+    #[cfg(feature = "carddav")]
+    namespaces.put("CARD".to_string(), NS_CARDDAV_URI.to_string());
+
+    let mut reports = dav_elem(pfx, "supported-report-set");
+    reports.namespaces = Some(namespaces);
+    let mut report_names = vec![(NS_DAV_URI, pfx, "expand-property")];
+    if supports_versioning {
+        report_names.push((NS_DAV_URI, pfx, "version-tree"));
+    }
+    if supports_acl {
+        report_names.extend([
+            (NS_DAV_URI, pfx, "acl-principal-prop-set"),
+            (NS_DAV_URI, pfx, "principal-match"),
+            (NS_DAV_URI, pfx, "principal-property-search"),
+            (NS_DAV_URI, pfx, "principal-search-property-set"),
+        ]);
+    }
+    #[cfg(feature = "caldav")]
+    report_names.extend([
+        (NS_CALDAV_URI, "C", "calendar-query"),
+        (NS_CALDAV_URI, "C", "calendar-multiget"),
+    ]);
+    #[cfg(feature = "carddav")]
+    report_names.extend([
+        (NS_CARDDAV_URI, "CARD", "addressbook-query"),
+        (NS_CARDDAV_URI, "CARD", "addressbook-multiget"),
+    ]);
+
+    for (namespace, prefix, report_name) in report_names {
+        let mut supported_report = dav_elem(pfx, "supported-report");
+        let mut report = dav_elem(pfx, "report");
+        let mut name = Element::new3(prefix, report_name, Vec::new());
+        name.namespace = Some(namespace.to_string());
+        report.push_element(name);
+        supported_report.push_element(report);
+        reports.push_element(supported_report);
+    }
+    reports
+}
+
+fn create_acl_element(pfx: &str, acl: &DavAcl) -> Element {
+    let mut acl_element = dav_elem(pfx, "acl");
+    for ace in &acl.aces {
+        let mut ace_element = dav_elem(pfx, "ace");
+        let mut principal = dav_elem(pfx, "principal");
+        principal.push_element(create_principal_element(pfx, &ace.principal));
+        ace_element.push_element(principal);
+
+        let access_name = match ace.access {
+            DavAceAccess::Grant => "grant",
+            DavAceAccess::Deny => "deny",
+        };
+        let mut access = dav_elem(pfx, access_name);
+        for privilege in &ace.privileges {
+            let mut privilege_element = dav_elem(pfx, "privilege");
+            privilege_element.push_element(create_privilege_element(pfx, privilege));
+            access.push_element(privilege_element);
+        }
+        ace_element.push_element(access);
+
+        if let Some(href) = &ace.inherited_from {
+            let mut inherited = dav_elem(pfx, "inherited");
+            inherited.push_element(dav_elem(pfx, "href").text(href.clone()));
+            ace_element.push_element(inherited);
+        }
+        if ace.protected {
+            ace_element.push_element(dav_elem(pfx, "protected"));
+        }
+        acl_element.push_element(ace_element);
+    }
+    acl_element
+}
+
+fn create_acl_restrictions_element(pfx: &str, restrictions: &DavAclRestrictions) -> Element {
+    let mut element = dav_elem(pfx, "acl-restrictions");
+    if restrictions.grant_only {
+        element.push_element(dav_elem(pfx, "grant-only"));
+    }
+    if restrictions.no_invert {
+        element.push_element(dav_elem(pfx, "no-invert"));
+    }
+    if restrictions.deny_before_grant {
+        element.push_element(dav_elem(pfx, "deny-before-grant"));
+    }
+    if !restrictions.required_principals.is_empty() {
+        let mut required = dav_elem(pfx, "required-principal");
+        for principal in &restrictions.required_principals {
+            required.push_element(create_principal_element(pfx, principal));
+        }
+        element.push_element(required);
+    }
+    element
+}
+
+fn create_href_set(pfx: &str, name: &str, hrefs: &[String]) -> Element {
+    let mut element = dav_elem(pfx, name);
+    for href in hrefs {
+        element.push_element(dav_elem(pfx, "href").text(href.clone()));
+    }
+    element
+}
+
+fn create_text_property(prop: &Element, value: String) -> Element {
+    let mut element = prop.clone();
+    element.children.push(XMLNode::Text(value));
+    element
+}
+
+fn create_principal_element(pfx: &str, principal: &DavAclPrincipal) -> Element {
+    match principal {
+        DavAclPrincipal::All => dav_elem(pfx, "all"),
+        DavAclPrincipal::SelfPrincipal => dav_elem(pfx, "self"),
+        DavAclPrincipal::Authenticated => dav_elem(pfx, "authenticated"),
+        DavAclPrincipal::Unauthenticated => dav_elem(pfx, "unauthenticated"),
+        DavAclPrincipal::Href(href) => dav_elem(pfx, "href").text(href.clone()),
+        DavAclPrincipal::Property { namespace, name } => {
+            let mut property = dav_elem(pfx, "property");
+            property.push_element(create_qname_element(name, namespace.as_deref(), pfx));
+            property
+        }
+        DavAclPrincipal::Invert(principal) => {
+            let mut invert = dav_elem(pfx, "invert");
+            let mut nested_principal = dav_elem(pfx, "principal");
+            nested_principal.push_element(create_principal_element(pfx, principal));
+            invert.push_element(nested_principal);
+            invert
+        }
+    }
+}
+
+pub(crate) fn create_privilege_element(pfx: &str, privilege: &DavPrivilege) -> Element {
+    match privilege {
+        DavPrivilege::All => dav_elem(pfx, "all"),
+        DavPrivilege::Read => dav_elem(pfx, "read"),
+        DavPrivilege::ReadAcl => dav_elem(pfx, "read-acl"),
+        DavPrivilege::ReadCurrentUserPrivilegeSet => {
+            dav_elem(pfx, "read-current-user-privilege-set")
+        }
+        DavPrivilege::Write => dav_elem(pfx, "write"),
+        DavPrivilege::WriteAcl => dav_elem(pfx, "write-acl"),
+        DavPrivilege::WriteProperties => dav_elem(pfx, "write-properties"),
+        DavPrivilege::WriteContent => dav_elem(pfx, "write-content"),
+        DavPrivilege::Bind => dav_elem(pfx, "bind"),
+        DavPrivilege::Unbind => dav_elem(pfx, "unbind"),
+        DavPrivilege::Unlock => dav_elem(pfx, "unlock"),
+        DavPrivilege::Extension { namespace, name } => {
+            create_qname_element(name, namespace.as_deref(), pfx)
+        }
+    }
+}
+
+fn create_qname_element(name: &str, namespace: Option<&str>, dav_pfx: &str) -> Element {
+    match namespace {
+        Some("DAV:") => dav_elem(dav_pfx, name),
+        Some(namespace) => {
+            let mut element = Element::new(name);
+            element.prefix = Some("P".to_string());
+            element.namespace = Some(namespace.to_string());
+            let mut namespaces = Namespace::empty();
+            namespaces.put("P".to_string(), namespace.to_string());
+            element.namespaces = Some(namespaces);
+            element
+        }
+        None => Element::new(name),
+    }
+}
+
+fn create_current_user_privilege_set(pfx: &str, privileges: &[DavPrivilege]) -> Element {
+    let mut result = dav_elem(pfx, "current-user-privilege-set");
+    let mut expanded = Vec::new();
+    for privilege in privileges {
+        match privilege {
+            DavPrivilege::All => {
+                for privilege in [
+                    DavPrivilege::Read,
+                    DavPrivilege::Write,
+                    DavPrivilege::Bind,
+                    DavPrivilege::Unbind,
+                    DavPrivilege::WriteProperties,
+                    DavPrivilege::WriteContent,
+                    DavPrivilege::Unlock,
+                ] {
+                    push_unique_privilege(&mut expanded, privilege);
+                }
+            }
+            DavPrivilege::Write => {
+                for privilege in [
+                    DavPrivilege::Write,
+                    DavPrivilege::Bind,
+                    DavPrivilege::Unbind,
+                    DavPrivilege::WriteProperties,
+                    DavPrivilege::WriteContent,
+                ] {
+                    push_unique_privilege(&mut expanded, privilege);
+                }
+            }
+            DavPrivilege::Read => {
+                push_unique_privilege(&mut expanded, DavPrivilege::Read);
+            }
+            DavPrivilege::ReadAcl
+            | DavPrivilege::ReadCurrentUserPrivilegeSet
+            | DavPrivilege::WriteAcl => {}
+            other => push_unique_privilege(&mut expanded, other.clone()),
+        }
+    }
+    for privilege in &expanded {
+        let mut wrapper = dav_elem(pfx, "privilege");
+        wrapper.push_element(create_privilege_element(pfx, privilege));
+        result.push_element(wrapper);
+    }
+    result
+}
+
+fn push_unique_privilege(privileges: &mut Vec<DavPrivilege>, privilege: DavPrivilege) {
+    if !privileges.contains(&privilege) {
+        privileges.push(privilege);
+    }
 }
 
 #[allow(dead_code)]
@@ -1873,7 +2443,7 @@ fn element_to_davprop_full(elem: &Element) -> DavProp {
     }
 }
 
-fn element_to_davprop(elem: &Element) -> DavProp {
+pub(crate) fn element_to_davprop(elem: &Element) -> DavProp {
     DavProp {
         name: elem.name.clone(),
         prefix: elem.prefix.clone(),

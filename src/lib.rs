@@ -54,15 +54,30 @@
 //! - CalDAV properties (supported-calendar-component-set, etc.)
 //! - iCalendar data validation and processing
 //!
-//! The litmus test suite also has tests for RFC3744 "acl" and "principal",
-//! for which there is partial support: a filesystem backend can declare
-//! [principal resources][GuardedFileSystem::principal_metadata], and the
-//! `DAV:current-user-principal` (RFC5397), `DAV:principal-URL`, `DAV:owner`
-//! and `DAV:supported-privilege-set` live properties are generated.
-//! `DAV:current-user-privilege-set` is not advertised because there is no
-//! access control model that could provide an exact per-user privilege set.
-//! The ACL method is not supported, and neither are RFC5842 "bind" and
-//! RFC3253 "versioning".
+//! The litmus test suite also has tests for RFC3744 "acl" and "principal".
+//! Principal metadata and principal-related properties are supported. A guarded
+//! filesystem can opt into the ACL method and ACL properties by implementing
+//! the ACL hooks and reporting [`GuardedFileSystem::supports_acl`], or by using
+//! [`GuardedFileSystemWrapper`] with a [`GuardedFileSystemHooks`] provider. It
+//! must provide stored ACLs and effective per-user privileges; it may also
+//! expose ACL restrictions, inherited ACLs, and principal collections. The
+//! handler checks core operation privileges and validates supported ACL
+//! restrictions. Handlers exist for all four RFC3744 principal reports:
+//! `acl-principal-prop-set`, `principal-match`, `principal-property-search`,
+//! and `principal-search-property-set`. The first uses internal PROPFIND
+//! requests; the other three use backend hooks to match principals and
+//! advertise searchable properties. Existing filesystems do not opt in by
+//! default. Backend-specific ACL conflict checks and principal validation
+//! remain backend-dependent, so RFC3744 coverage remains partial.
+//! A guarded filesystem can also opt into core DeltaV version-control
+//! operations by implementing the version hooks and reporting
+//! [`GuardedFileSystem::supports_versioning`]. `VERSION-CONTROL`, `CHECKOUT`,
+//! `CHECKIN`, and `UNCHECKOUT` preserve the working resource URL while the
+//! backend exposes immutable version URLs. The `expand-property` REPORT
+//! expands same-authority local DAV links, and the basic `version-tree` REPORT
+//! returns version metadata. RFC3253 coverage remains partial: workspaces,
+//! activities, baselines, and the complete report set are not implemented.
+//! RFC5842 "bind" is also not supported.
 //!
 //! The relevant parts of the HTTP RFCs are also implemented, such as the
 //! preconditions (If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since,
@@ -220,6 +235,8 @@ pub mod dav_filters;
 mod davhandler;
 mod davheaders;
 mod errors;
+mod fs_wrapper;
+mod handle_acl;
 #[cfg(any(docsrs, feature = "caldav"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "caldav")))]
 mod handle_caldav;
@@ -228,12 +245,14 @@ mod handle_caldav;
 mod handle_carddav;
 mod handle_copymove;
 mod handle_delete;
+mod handle_expand_property;
 mod handle_gethead;
 mod handle_lock;
 mod handle_mkcol;
 mod handle_options;
 mod handle_props;
 mod handle_put;
+mod handle_versioning;
 #[cfg(any(docsrs, feature = "localfs"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "localfs")))]
 mod localfs_macos;
@@ -278,4 +297,5 @@ pub(crate) use crate::errors::{DavError, DavResult};
 pub(crate) use crate::fs::*;
 
 pub use crate::davhandler::{DavConfig, DavHandler, DavOptionHide};
+pub use crate::fs_wrapper::{GuardedFileSystemHooks, GuardedFileSystemWrapper};
 pub use crate::util::{DavMethod, DavMethodSet};

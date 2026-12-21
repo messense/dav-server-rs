@@ -22,6 +22,13 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
         let dav = "1,2,3,sabredav-partialupdate,addressbook";
         #[cfg(not(any(feature = "caldav", feature = "carddav")))]
         let dav = "1,2,3,sabredav-partialupdate";
+        let mut dav = dav.to_string();
+        if self.fs.supports_acl() {
+            dav.push_str(",access-control");
+        }
+        if self.fs.supports_versioning() {
+            dav.push_str(",version-control,checkout-in-place,version-history");
+        }
         h.insert("DAV", dav.parse().unwrap());
         h.insert("MS-Author-Via", "DAV".parse().unwrap());
         h.typed_insert(headers::ContentLength(0));
@@ -69,14 +76,28 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
             mm(&mut v, "OPTIONS", DavMethod::Options);
             mm(&mut v, "PROPFIND", DavMethod::PropFind);
             mm(&mut v, "COPY", DavMethod::Copy);
+            if self.fs.supports_acl() {
+                mm(&mut v, "ACL", DavMethod::Acl);
+            }
+            if self.fs.supports_versioning() {
+                mm(&mut v, "VERSION-CONTROL", DavMethod::VersionControl);
+                mm(&mut v, "CHECKIN", DavMethod::Checkin);
+                mm(&mut v, "CHECKOUT", DavMethod::Checkout);
+                mm(&mut v, "UNCHECKOUT", DavMethod::Uncheckout);
+            }
+            if self.fs.supports_acl() || self.fs.supports_versioning() {
+                mm(&mut v, "REPORT", DavMethod::Report);
+            }
+            #[cfg(any(feature = "caldav", feature = "carddav"))]
+            if !self.fs.supports_acl() && !self.fs.supports_versioning() {
+                mm(&mut v, "REPORT", DavMethod::Report);
+            }
             if path.as_bytes() != b"/" {
                 mm(&mut v, "MOVE", DavMethod::Move);
                 mm(&mut v, "DELETE", DavMethod::Delete);
             }
             mm(&mut v, "LOCK", DavMethod::Lock);
             mm(&mut v, "UNLOCK", DavMethod::Unlock);
-            #[cfg(any(feature = "caldav", feature = "carddav"))]
-            mm(&mut v, "REPORT", DavMethod::Report);
             #[cfg(feature = "caldav")]
             if is_unmapped {
                 mm(&mut v, "MKCALENDAR", DavMethod::MkCalendar);

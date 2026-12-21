@@ -30,6 +30,11 @@ pub enum DavMethod {
     Report = 0x2000,
     MkCalendar = 0x4000,
     MkAddressbook = 0x8000,
+    Acl = 0x10000,
+    VersionControl = 0x20000,
+    Checkin = 0x40000,
+    Checkout = 0x80000,
+    Uncheckout = 0x100000,
 }
 
 // translate method into our own enum that has webdav methods as well.
@@ -52,6 +57,11 @@ pub(crate) fn dav_method(m: &http::Method) -> DavResult<DavMethod> {
             "REPORT" => DavMethod::Report,
             "MKCALENDAR" => DavMethod::MkCalendar,
             "MKADDRESSBOOK" => DavMethod::MkAddressbook,
+            "ACL" => DavMethod::Acl,
+            "VERSION-CONTROL" => DavMethod::VersionControl,
+            "CHECKIN" => DavMethod::Checkin,
+            "CHECKOUT" => DavMethod::Checkout,
+            "UNCHECKOUT" => DavMethod::Uncheckout,
             _ => {
                 return Err(DavError::UnknownDavMethod);
             }
@@ -133,6 +143,11 @@ impl DavMethodSet {
                 "report" => DavMethod::Report as u32,
                 "mkcalendar" => DavMethod::MkCalendar as u32,
                 "mkaddressbook" => DavMethod::MkAddressbook as u32,
+                "acl" => DavMethod::Acl as u32,
+                "version-control" => DavMethod::VersionControl as u32,
+                "checkin" => DavMethod::Checkin as u32,
+                "checkout" => DavMethod::Checkout as u32,
+                "uncheckout" => DavMethod::Uncheckout as u32,
                 "http-ro" => Self::HTTP_RO.0,
                 "http-rw" => Self::HTTP_RW.0,
                 "webdav-ro" => Self::WEBDAV_RO.0,
@@ -165,6 +180,7 @@ pub(crate) fn systemtime_to_httpdate(t: SystemTime) -> String {
     v[0].to_str().unwrap().to_owned()
 }
 
+#[cfg(any(feature = "proppatch", test))]
 pub(crate) fn httpdate_to_systemtime(s: &str) -> Option<SystemTime> {
     let v = http::HeaderValue::from_str(s.trim()).ok()?;
     let mut iter = std::iter::once(&v);
