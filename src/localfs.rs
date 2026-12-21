@@ -20,7 +20,7 @@ use std::os::unix::{
 use std::os::windows::fs::FileTimesExt;
 #[cfg(target_os = "windows")]
 use std::os::windows::prelude::*;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
@@ -236,15 +236,20 @@ impl LocalFs {
         pathbuf
     }
 
-    fn fspath(&self, path: &DavPath) -> PathBuf {
+    fn fspath(&self, path: &DavPath) -> FsResult<PathBuf> {
+        if self.inner.is_file {
+            return Ok(self.inner.basedir.clone());
+        }
+        let rel = path.as_rel_ospath();
+        if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+            return Err(FsError::Forbidden);
+        }
         if self.inner.case_insensitive {
-            crate::localfs_windows::resolve(&self.inner.basedir, path)
+            Ok(crate::localfs_windows::resolve(&self.inner.basedir, path))
         } else {
             let mut pathbuf = self.inner.basedir.clone();
-            if !self.inner.is_file {
-                pathbuf.push(path.as_rel_ospath());
-            }
-            pathbuf
+            pathbuf.push(rel);
+            Ok(pathbuf)
         }
     }
 
@@ -272,7 +277,7 @@ impl DavFileSystem for LocalFs {
             if let Some(meta) = self.is_virtual(davpath) {
                 return Ok(meta);
             }
-            let path = self.fspath(davpath);
+            let path = self.fspath(davpath)?;
             if self.is_notfound(&path) {
                 return Err(FsError::NotFound);
             }
@@ -290,7 +295,7 @@ impl DavFileSystem for LocalFs {
             if let Some(meta) = self.is_virtual(davpath) {
                 return Ok(meta);
             }
-            let path = self.fspath(davpath);
+            let path = self.fspath(davpath)?;
             if self.is_notfound(&path) {
                 return Err(FsError::NotFound);
             }
@@ -312,7 +317,7 @@ impl DavFileSystem for LocalFs {
     ) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
         async move {
             trace!("FS: read_dir {:?}", self.fspath_dbg(davpath));
-            let path = self.fspath(davpath);
+            let path = self.fspath(davpath)?;
             let path2 = path.clone();
             let iter = self.blocking(move || std::fs::read_dir(&path)).await;
             match iter {
@@ -345,7 +350,7 @@ impl DavFileSystem for LocalFs {
             }
             #[cfg(unix)]
             let mode = if self.inner.public { 0o666 } else { 0o600 };
-            let path = self.fspath(path);
+            let path = self.fspath(path)?;
             self.blocking(move || {
                 #[cfg(unix)]
                 let res = std::fs::OpenOptions::new()
@@ -387,7 +392,7 @@ impl DavFileSystem for LocalFs {
             }
             #[cfg(unix)]
             let mode = if self.inner.public { 0o777 } else { 0o700 };
-            let path = self.fspath(path);
+            let path = self.fspath(path)?;
             self.blocking(move || {
                 #[cfg(unix)]
                 {
@@ -411,7 +416,7 @@ impl DavFileSystem for LocalFs {
     fn remove_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
             trace!("FS: remove_dir {:?}", self.fspath_dbg(path));
-            let path = self.fspath(path);
+            let path = self.fspath(path)?;
             self.blocking(move || std::fs::remove_dir(path).map_err(|e| e.into()))
                 .await
         }
@@ -424,7 +429,7 @@ impl DavFileSystem for LocalFs {
             if self.is_forbidden(path) {
                 return Err(FsError::Forbidden);
             }
-            let path = self.fspath(path);
+            let path = self.fspath(path)?;
             self.blocking(move || std::fs::remove_file(path).map_err(|e| e.into()))
                 .await
         }
@@ -441,8 +446,8 @@ impl DavFileSystem for LocalFs {
             if self.is_forbidden(from) || self.is_forbidden(to) {
                 return Err(FsError::Forbidden);
             }
-            let frompath = self.fspath(from);
-            let topath = self.fspath(to);
+            let frompath = self.fspath(from)?;
+            let topath = self.fspath(to)?;
             self.blocking(move || {
                 match std::fs::rename(&frompath, &topath) {
                     Ok(v) => Ok(v),
@@ -475,8 +480,8 @@ impl DavFileSystem for LocalFs {
             if self.is_forbidden(from) || self.is_forbidden(to) {
                 return Err(FsError::Forbidden);
             }
-            let path_from = self.fspath(from);
-            let path_to = self.fspath(to);
+            let path_from = self.fspath(from)?;
+            let path_to = self.fspath(to)?;
 
             match self
                 .blocking(move || reflink_or_copy(path_from, path_to))
@@ -503,7 +508,7 @@ impl DavFileSystem for LocalFs {
             if self.is_forbidden(davpath) {
                 return Err(FsError::Forbidden);
             }
-            let path = self.fspath(davpath);
+            let path = self.fspath(davpath)?;
             self.blocking(move || {
                 open_for_times(&path)?
                     .set_modified(tm)
@@ -527,7 +532,7 @@ impl DavFileSystem for LocalFs {
                 if self.is_forbidden(davpath) {
                     return Err(FsError::Forbidden);
                 }
-                let path = self.fspath(davpath);
+                let path = self.fspath(davpath)?;
                 self.blocking(move || {
                     let file = open_for_times(&path)?;
                     let times = std::fs::FileTimes::new().set_created(tm);

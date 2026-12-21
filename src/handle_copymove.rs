@@ -130,7 +130,7 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
 
             // The file system may copy the whole collection at once, unless the
             // destination is inside it.
-			// TODO: support copy_tree for ACL
+            // TODO: support copy_tree for ACL
             if depth == Depth::Infinity
                 && !topdest.as_bytes().starts_with(source.as_bytes())
                 && !self.fs.supports_acl()
