@@ -1470,16 +1470,22 @@ impl<C: Clone + Send + Sync + 'static> PropWriter<C> {
                             match (prop.name.as_str(), version_resource_kind(&history, path)) {
                                 ("version-history", VersionResourceKind::Controlled)
                                 | ("version-history", VersionResourceKind::Version(_)) => {
-                                    Some(create_href_set(pfx, &prop.name, &[history.href.clone()]))
+                                    Some(create_href_set(
+                                        pfx,
+                                        &prop.name,
+                                        std::slice::from_ref(&history.href),
+                                    ))
                                 }
-                                ("checked-in", VersionResourceKind::Controlled) => history
-                                    .checked_in
-                                    .as_ref()
-                                    .map(|href| create_href_set(pfx, &prop.name, &[href.clone()])),
-                                ("checked-out", VersionResourceKind::Controlled) => history
-                                    .checked_out
-                                    .as_ref()
-                                    .map(|href| create_href_set(pfx, &prop.name, &[href.clone()])),
+                                ("checked-in", VersionResourceKind::Controlled) => {
+                                    history.checked_in.as_ref().map(|href| {
+                                        create_href_set(pfx, &prop.name, std::slice::from_ref(href))
+                                    })
+                                }
+                                ("checked-out", VersionResourceKind::Controlled) => {
+                                    history.checked_out.as_ref().map(|href| {
+                                        create_href_set(pfx, &prop.name, std::slice::from_ref(href))
+                                    })
+                                }
                                 ("version-set", VersionResourceKind::History) => {
                                     if history.versions.is_empty() {
                                         return Err(FsError::GeneralFailure.into());

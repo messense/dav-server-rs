@@ -677,11 +677,11 @@ where
             )
             .await?
             {
-                return Ok(crate::handle_acl::need_privileges_response(
+                return crate::handle_acl::need_privileges_response(
                     &self.dav_prefix,
                     &privilege_path,
                     &privilege,
-                )?);
+                );
             }
         }
         let required_privilege = match method {
@@ -714,11 +714,11 @@ where
             )
             .await?
             {
-                return Ok(crate::handle_acl::need_privileges_response(
+                return crate::handle_acl::need_privileges_response(
                     &self.dav_prefix,
                     &privilege_path,
                     &privilege,
-                )?);
+                );
             }
         }
 

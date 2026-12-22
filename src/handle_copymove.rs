@@ -99,8 +99,7 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
             if target_meta
                 .as_ref()
                 .is_some_and(|target| target.is_dir() != meta.is_dir())
-            {
-                if let Err(error) = self
+                && let Err(error) = self
                     .delete_items(
                         multierror,
                         Depth::Infinity,
@@ -109,12 +108,11 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                         crate::handle_delete::DeleteAclRequirement::ReplaceTarget,
                     )
                     .await
-                {
-                    return match error {
-                        DavError::Status(_) => Ok(()),
-                        error => Err(error),
-                    };
-                }
+            {
+                return match error {
+                    DavError::Status(_) => Ok(()),
+                    error => Err(error),
+                };
             }
 
             // if it's a file we can overwrite it.

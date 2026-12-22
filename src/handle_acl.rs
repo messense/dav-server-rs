@@ -229,10 +229,10 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
             match principal_href(&ace.principal) {
                 Some(href) => push_unique(&mut principal_urls, href),
                 None => {
-                    if let Some(property) = principal_property(&ace.principal) {
-                        if let Some(href) = self.propfind_property_href(&path, &property).await? {
-                            push_unique(&mut principal_urls, href);
-                        }
+                    if let Some(property) = principal_property(&ace.principal)
+                        && let Some(href) = self.propfind_property_href(&path, &property).await?
+                    {
+                        push_unique(&mut principal_urls, href);
                     }
                 }
             }
@@ -451,7 +451,10 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
         property: &Element,
     ) -> DavResult<Option<String>> {
         let doc = self
-            .propfind_document(&path.with_prefix().as_url_string(), &[property.clone()])
+            .propfind_document(
+                &path.with_prefix().as_url_string(),
+                std::slice::from_ref(property),
+            )
             .await?;
         Ok(doc
             .child_elems_iter()
@@ -531,7 +534,7 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
             .handle_propfind(&request, &emitter.into_inner().take())
             .await?;
         let body = response.into_body().collect().await?.to_bytes();
-        Element::parse2(body.as_ref()).map_err(Into::into)
+        Element::parse2(body.as_ref())
     }
 }
 
@@ -646,13 +649,13 @@ fn principal_result_property_element(prop: &DavProp) -> DavResult<Element> {
         Some(xml) => Element::parse2(xml).map_err(|_| DavError::XmlParseError)?,
         None => Element::new(&prop.name),
     };
-    if prop.xml.is_none() {
-        if let Some(namespace) = &prop.namespace {
-            let prefix = prop.prefix.as_deref().unwrap_or("");
-            element = element.ns(prefix, namespace);
-            element.prefix = prop.prefix.clone();
-            element.namespace = Some(namespace.clone());
-        }
+    if prop.xml.is_none()
+        && let Some(namespace) = &prop.namespace
+    {
+        let prefix = prop.prefix.as_deref().unwrap_or("");
+        element = element.ns(prefix, namespace);
+        element.prefix = prop.prefix.clone();
+        element.namespace = Some(namespace.clone());
     }
     if element.name != prop.name || element.namespace != prop.namespace {
         return Err(DavError::XmlParseError);
@@ -935,10 +938,7 @@ fn parse_privilege(element: &Element) -> DavResult<DavPrivilege> {
     })
 }
 
-fn acl_precondition<'a>(
-    acl: &DavAcl,
-    restrictions: &'a DavAclRestrictions,
-) -> Option<&'static str> {
+fn acl_precondition(acl: &DavAcl, restrictions: &DavAclRestrictions) -> Option<&'static str> {
     if acl.aces.iter().any(|ace| {
         ace.privileges
             .iter()
@@ -991,10 +991,7 @@ fn acl_precondition<'a>(
 }
 
 fn principal_contains_invert(principal: &DavAclPrincipal) -> bool {
-    match principal {
-        DavAclPrincipal::Invert(_) => true,
-        _ => false,
-    }
+    matches!(principal, DavAclPrincipal::Invert(_))
 }
 
 fn acl_precondition_response(pfx: &str, condition: &str) -> DavResult<Response<Body>> {

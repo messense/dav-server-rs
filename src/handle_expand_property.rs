@@ -15,6 +15,8 @@ use crate::{DavInner, DavResult};
 
 const DAV_NAMESPACE: &str = "DAV:";
 
+type PropertyResults = HashMap<(String, String), (StatusCode, Option<Element>)>;
+
 #[derive(Clone)]
 struct PropertySelector {
     name: String,
@@ -190,7 +192,7 @@ fn propfind_properties<'a, C>(
     inner: &'a DavInner<C>,
     path: &'a DavPath,
     selectors: &'a [PropertySelector],
-) -> BoxFuture<'a, DavResult<HashMap<(String, String), (StatusCode, Option<Element>)>>>
+) -> BoxFuture<'a, DavResult<PropertyResults>>
 where
     C: Clone + Send + Sync + 'static,
 {
