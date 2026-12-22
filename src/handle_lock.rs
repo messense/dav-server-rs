@@ -238,6 +238,27 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
             self.fixpath(&mut res, &mut path, meta);
         }
 
+        if self.fs.supports_acl() {
+            let owns_lock = locksystem.discover(&path).await.iter().any(|lock| {
+                lock.token == token && lock.principal.as_deref() == self.principal.as_deref()
+            });
+            if !owns_lock
+                && !crate::handle_acl::has_privilege(
+                    self.fs.as_ref(),
+                    &path,
+                    &self.credentials,
+                    &crate::fs::DavPrivilege::Unlock,
+                )
+                .await?
+            {
+                return crate::handle_acl::need_privileges_response(
+                    &self.dav_prefix,
+                    &path,
+                    &crate::fs::DavPrivilege::Unlock,
+                );
+            }
+        }
+
         match locksystem.unlock(&path, token).await {
             Ok(_) => {
                 *res.status_mut() = SC::NO_CONTENT;

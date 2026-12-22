@@ -273,6 +273,7 @@ impl<C> DavConfig<C> {
 //
 // At the start of the request, DavConfig is used to generate
 // a DavInner struct. DavInner::handle then handles the request.
+#[derive(Clone)]
 pub(crate) struct DavInner<C> {
     pub prefix: String,
     pub fs: Box<dyn GuardedFileSystem<C>>,
@@ -656,6 +657,70 @@ where
 
         // make sure the request path is valid.
         let path = DavPath::from_uri_and_prefix(req.uri(), &self.prefix)?;
+        if self.fs.supports_acl()
+            && matches!(method, DavMethod::Put | DavMethod::Patch | DavMethod::Lock)
+        {
+            let (privilege_path, privilege) = if method != DavMethod::Patch {
+                match self.fs.metadata(&path, &self.credentials).await {
+                    Ok(_) => (path.clone(), DavPrivilege::WriteContent),
+                    Err(FsError::NotFound) => (path.parent(), DavPrivilege::Bind),
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                (path.clone(), DavPrivilege::WriteContent)
+            };
+            if !crate::handle_acl::has_privilege(
+                self.fs.as_ref(),
+                &privilege_path,
+                &self.credentials,
+                &privilege,
+            )
+            .await?
+            {
+                return crate::handle_acl::need_privileges_response(
+                    &self.dav_prefix,
+                    &privilege_path,
+                    &privilege,
+                );
+            }
+        }
+        let required_privilege = match method {
+            DavMethod::Get
+            | DavMethod::Head
+            | DavMethod::PropFind
+            | DavMethod::Report
+            | DavMethod::Copy
+            | DavMethod::Options => Some(DavPrivilege::Read),
+            DavMethod::PropPatch => Some(DavPrivilege::WriteProperties),
+            DavMethod::Delete => Some(DavPrivilege::Unbind),
+            DavMethod::MkCol | DavMethod::MkCalendar | DavMethod::MkAddressbook => {
+                Some(DavPrivilege::Bind)
+            }
+            _ => None,
+        };
+        if let Some(privilege) = required_privilege {
+            let privilege_path = match method {
+                DavMethod::Delete
+                | DavMethod::MkCol
+                | DavMethod::MkCalendar
+                | DavMethod::MkAddressbook => path.parent(),
+                _ => path.clone(),
+            };
+            if !crate::handle_acl::has_privilege(
+                self.fs.as_ref(),
+                &privilege_path,
+                &self.credentials,
+                &privilege,
+            )
+            .await?
+            {
+                return crate::handle_acl::need_privileges_response(
+                    &self.dav_prefix,
+                    &privilege_path,
+                    &privilege,
+                );
+            }
+        }
 
         // PUT is the only handler that reads the body itself. All the
         // other handlers either expected no body, or a pre-read Vec<u8>.
@@ -671,6 +736,11 @@ where
             | DavMethod::PropFind
             | DavMethod::PropPatch
             | DavMethod::Lock
+            | DavMethod::Acl
+            | DavMethod::VersionControl
+            | DavMethod::Checkin
+            | DavMethod::Checkout
+            | DavMethod::Uncheckout
             | DavMethod::Report
             | DavMethod::MkCalendar
             | DavMethod::MkAddressbook => {}
@@ -692,19 +762,70 @@ where
             DavMethod::PropPatch => Err(DavError::StatusClose(StatusCode::NOT_IMPLEMENTED)),
             DavMethod::MkCol => self.handle_mkcol(&req).await,
             DavMethod::Delete => self.handle_delete(&req).await,
+            DavMethod::Acl => self.handle_acl(&req, &body_data).await,
+            DavMethod::VersionControl
+            | DavMethod::Checkin
+            | DavMethod::Checkout
+            | DavMethod::Uncheckout => self.handle_versioning(&req, method, &body_data).await,
             DavMethod::Lock => self.handle_lock(&req, &body_data).await,
             DavMethod::Unlock => self.handle_unlock(&req).await,
             DavMethod::Head | DavMethod::Get => self.handle_get(&req).await,
             DavMethod::Copy | DavMethod::Move => self.handle_copymove(&req, method).await,
             DavMethod::Put | DavMethod::Patch => self.handle_put(&req, body_strm.unwrap()).await,
             #[cfg(any(feature = "caldav", feature = "carddav"))]
-            DavMethod::Report => self.handle_report(&req, &body_data).await,
+            DavMethod::Report => {
+                if let Some(response) =
+                    crate::handle_expand_property::handle_expand_property_report(
+                        &self, &req, &body_data,
+                    )
+                    .await?
+                {
+                    Ok(response)
+                } else if let Some(response) = self.handle_version_report(&req, &body_data).await? {
+                    Ok(response)
+                } else if let Some(response) = crate::handle_acl::handle_acl_report(
+                    &self,
+                    &req,
+                    &body_data,
+                    &self.dav_prefix,
+                    self.fs.supports_acl(),
+                )
+                .await?
+                {
+                    Ok(response)
+                } else {
+                    self.handle_report(&req, &body_data).await
+                }
+            }
             #[cfg(feature = "caldav")]
             DavMethod::MkCalendar => self.handle_mkcalendar(&req, &body_data).await,
             #[cfg(feature = "carddav")]
             DavMethod::MkAddressbook => self.handle_mkaddressbook(&req, &body_data).await,
             #[cfg(not(any(feature = "caldav", feature = "carddav")))]
-            DavMethod::Report => Err(DavError::StatusClose(StatusCode::NOT_IMPLEMENTED)),
+            DavMethod::Report => {
+                if let Some(response) =
+                    crate::handle_expand_property::handle_expand_property_report(
+                        &self, &req, &body_data,
+                    )
+                    .await?
+                {
+                    Ok(response)
+                } else if let Some(response) = self.handle_version_report(&req, &body_data).await? {
+                    Ok(response)
+                } else if let Some(response) = crate::handle_acl::handle_acl_report(
+                    &self,
+                    &req,
+                    &body_data,
+                    &self.dav_prefix,
+                    self.fs.supports_acl(),
+                )
+                .await?
+                {
+                    Ok(response)
+                } else {
+                    Err(DavError::StatusClose(StatusCode::NOT_IMPLEMENTED))
+                }
+            }
             #[cfg(not(feature = "caldav"))]
             DavMethod::MkCalendar => Err(DavError::StatusClose(StatusCode::NOT_IMPLEMENTED)),
             #[cfg(not(feature = "carddav"))]

@@ -294,13 +294,24 @@ mod principal_tests {
                 "missing {name} in {content}"
             );
         }
-        assert_eq!(content.matches("<D:supported-privilege>").count(), 7);
+        for name in [
+            "read-acl",
+            "read-current-user-privilege-set",
+            "write-acl",
+            "unlock",
+        ] {
+            assert!(
+                content.contains(&format!("<D:{name}>")),
+                "missing {name} in {content}"
+            );
+        }
+        assert_eq!(content.matches("<D:supported-privilege>").count(), 11);
         assert_eq!(
             content.matches(r#"<D:description xml:lang="en">"#).count(),
-            7
+            11
         );
-        // DAV:all is an abstract aggregate privilege.
-        assert_eq!(content.matches("<D:abstract>").count(), 1);
+        // DAV:all and the ACL-reading/writing privileges are abstract.
+        assert_eq!(content.matches("<D:abstract>").count(), 4);
 
         // RFC3744 section 5.4: without a real ACL model there is no exact
         // per-user privilege set, so this property does not exist.
@@ -332,7 +343,14 @@ mod principal_tests {
         )
         .await;
 
-        for name in ["principal-URL", "owner", "supported-privilege-set"] {
+        for name in [
+            "principal-URL",
+            "owner",
+            "alternate-URI-set",
+            "group-member-set",
+            "group-membership",
+            "supported-privilege-set",
+        ] {
             assert!(
                 content.contains(&format!("<D:{name}")),
                 "missing {name} in {content}"
@@ -343,6 +361,30 @@ mod principal_tests {
         // the response href and no privilege tree is emitted.
         assert_eq!(content.matches("<D:href").count(), 1);
         assert!(!content.contains("<D:privilege"));
+    }
+
+    #[tokio::test]
+    async fn test_principal_group_properties() {
+        let server = setup();
+        let content = propfind(
+            &server,
+            PRINCIPAL,
+            "0",
+            r#"<D:propfind xmlns:D="DAV:"><D:prop><D:alternate-URI-set/><D:group-member-set/><D:group-membership/></D:prop></D:propfind>"#,
+        )
+        .await;
+        assert!(content.contains("<D:alternate-URI-set"));
+        assert!(content.contains("<D:group-member-set"));
+        assert!(content.contains("<D:group-membership"));
+
+        let content = propfind(
+            &server,
+            "/",
+            "0",
+            r#"<D:propfind xmlns:D="DAV:"><D:prop><D:alternate-URI-set/><D:group-member-set/><D:group-membership/></D:prop></D:propfind>"#,
+        )
+        .await;
+        assert!(content.contains("HTTP/1.1 404 Not Found"));
     }
 
     #[tokio::test]
@@ -359,6 +401,9 @@ mod principal_tests {
         // These only exist on principal resources.
         assert!(!content.contains("<D:principal-URL"));
         assert!(!content.contains("<D:owner"));
+        assert!(!content.contains("<D:alternate-URI-set"));
+        assert!(!content.contains("<D:group-member-set"));
+        assert!(!content.contains("<D:group-membership"));
 
         // The supported privilege set is static capability information, so it
         // exists on every resource. The per-user privilege set is not

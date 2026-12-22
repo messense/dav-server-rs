@@ -12,6 +12,12 @@ use crate::fs::*;
 use crate::multierror::{MultiError, multi_error};
 use crate::{DavInner, DavResult};
 
+#[derive(Clone, Copy)]
+pub(crate) enum DeleteAclRequirement {
+    Unbind,
+    ReplaceTarget,
+}
+
 // map_err helper.
 async fn add_status<'a>(m_err: &'a mut MultiError, path: &'a DavPath, e: FsError) -> DavError {
     let status = DavError::FsError(e).statuscode();
@@ -41,8 +47,33 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
         depth: Depth,
         meta: Box<dyn DavMetaData + 'a>,
         path: &'a DavPath,
+        acl_requirement: DeleteAclRequirement,
     ) -> BoxFuture<'a, DavResult<()>> {
         async move {
+            if self.fs.supports_acl() {
+                let required = match acl_requirement {
+                    DeleteAclRequirement::Unbind => {
+                        vec![(path.parent(), DavPrivilege::Unbind)]
+                    }
+                    DeleteAclRequirement::ReplaceTarget => vec![
+                        (path.clone(), DavPrivilege::WriteContent),
+                        (path.clone(), DavPrivilege::WriteProperties),
+                    ],
+                };
+                for (privilege_path, privilege) in required {
+                    if !crate::handle_acl::has_privilege(
+                        self.fs.as_ref(),
+                        &privilege_path,
+                        &self.credentials,
+                        &privilege,
+                    )
+                    .await?
+                    {
+                        return Err(add_status(res, path, FsError::Forbidden).await);
+                    }
+                }
+            }
+
             if !meta.is_dir() {
                 trace!("delete_items (file) {path} {depth:?}");
                 return match self.fs.remove_file(path, &self.credentials).await {
@@ -58,11 +89,13 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                 };
             }
 
-            // The file system may remove the whole collection at once.
-            match self.fs.remove_tree(path, &self.credentials).await {
-                Ok(()) => return Ok(()),
-                Err(FsError::NotImplemented) => {}
-                Err(e) => return Err(add_status(res, path, e).await),
+            // Walk ACL-protected trees so each member's required privilege can be checked.
+            if !self.fs.supports_acl() {
+                match self.fs.remove_tree(path, &self.credentials).await {
+                    Ok(()) => return Ok(()),
+                    Err(FsError::NotImplemented) => {}
+                    Err(e) => return Err(add_status(res, path, e).await),
+                }
             }
 
             // walk over all entries.
@@ -102,7 +135,10 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
 
                 // do the actual work. If this fails with a non-fs related error,
                 // return immediately.
-                if let Err(e) = self.delete_items(res, depth, meta, &npath).await {
+                if let Err(e) = self
+                    .delete_items(res, depth, meta, &npath, acl_requirement)
+                    .await
+                {
                     match e {
                         DavError::Status(_) => {
                             result = Err(e);
@@ -180,7 +216,13 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                 let mut multierror = MultiError::new(tx);
 
                 // now delete the path recursively.
-                let fut = self.delete_items(&mut multierror, depth, meta, &path);
+                let fut = self.delete_items(
+                    &mut multierror,
+                    depth,
+                    meta,
+                    &path,
+                    DeleteAclRequirement::Unbind,
+                );
                 if let Ok(()) = fut.await {
                     // Done. Now delete the path in the locksystem as well.
                     // Should really do this per resource, in case the delete partially fails. See TODO.pm

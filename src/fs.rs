@@ -11,7 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dyn_clone::{DynClone, clone_trait_object};
 use futures_util::{FutureExt, Stream, TryFutureExt};
-#[cfg(feature = "proppatch")]
 use http::StatusCode;
 
 use crate::davpath::DavPath;
@@ -53,7 +52,21 @@ pub enum FsError {
     TooLarge,
     /// Trying to MOVE over a mount boundary (EXDEV) (502)
     IsRemote,
+    /// An ACL update violates an ACL-specific precondition.
+    AclPrecondition(DavAclPrecondition),
 }
+
+/// ACL conditions reported by a backend when it applies a requested ACL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DavAclPrecondition {
+    NoAceConflict,
+    NoProtectedAceConflict,
+    NoInheritedAceConflict,
+    LimitedNumberOfAces,
+    RecognizedPrincipal,
+    AllowedPrincipal,
+}
+
 /// The Result type.
 pub type FsResult<T> = std::result::Result<T, FsError>;
 
@@ -113,6 +126,156 @@ pub struct DavProp {
     pub namespace: Option<String>,
     /// Value of the property as raw XML. Use DavProp::new() to create your custom props
     pub xml: Option<Vec<u8>>,
+}
+
+/// One property constraint in a principal-property-search report.
+#[derive(Debug, Clone)]
+pub struct DavPrincipalPropertySearch {
+    /// Properties whose text content must match `match_text`.
+    pub properties: Vec<DavProp>,
+    /// Search text supplied by the client.
+    pub match_text: String,
+}
+
+/// One property advertised by the principal-search-property-set report.
+#[derive(Debug, Clone)]
+pub struct DavPrincipalSearchProperty {
+    /// Property clients may search.
+    pub property: DavProp,
+    /// Human-readable description of the property.
+    pub description: String,
+}
+
+/// A requested property and its per-property status in a principal search report.
+#[derive(Debug, Clone)]
+pub struct DavPrincipalPropertyResult {
+    /// Property value for a 200 response; its children are omitted for an error status.
+    pub property: DavProp,
+    /// HTTP status for this property in the report's `DAV:propstat`.
+    pub status: StatusCode,
+}
+
+/// One principal or resource returned by an RFC3744 search report.
+#[derive(Debug, Clone)]
+pub struct DavPrincipalSearchResult {
+    /// URL of the matching resource.
+    pub href: String,
+    /// Requested properties and their individual statuses.
+    pub properties: Vec<DavPrincipalPropertyResult>,
+}
+
+/// A DAV principal that may appear in an access-control entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DavAclPrincipal {
+    /// The special principal that represents every user.
+    All,
+    /// The authenticated user's own principal.
+    SelfPrincipal,
+    /// Any authenticated user.
+    Authenticated,
+    /// Any unauthenticated user.
+    Unauthenticated,
+    /// A principal identified by its DAV URL.
+    Href(String),
+    /// A principal identified by a property on the principal resource.
+    Property {
+        namespace: Option<String>,
+        name: String,
+    },
+    /// The inverse of another principal expression.
+    Invert(Box<DavAclPrincipal>),
+}
+
+/// Whether an access-control entry grants or denies its privileges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DavAceAccess {
+    Grant,
+    Deny,
+}
+
+/// A DAV privilege.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DavPrivilege {
+    All,
+    Read,
+    ReadAcl,
+    ReadCurrentUserPrivilegeSet,
+    Write,
+    WriteAcl,
+    WriteProperties,
+    WriteContent,
+    Bind,
+    Unbind,
+    Unlock,
+    Extension {
+        namespace: Option<String>,
+        name: String,
+    },
+}
+
+/// One access-control entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DavAce {
+    /// Principal addressed by this ACE.
+    pub principal: DavAclPrincipal,
+    /// Whether this ACE grants or denies its privileges.
+    pub access: DavAceAccess,
+    /// Privileges governed by this ACE.
+    pub privileges: Vec<DavPrivilege>,
+    /// URL of the resource from which this ACE is inherited.
+    pub inherited_from: Option<String>,
+    /// Whether this ACE is protected from client modification.
+    pub protected: bool,
+}
+
+/// The ordered access-control entries for a resource.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DavAcl {
+    /// ACEs in evaluation order.
+    pub aces: Vec<DavAce>,
+}
+
+/// Constraints a client must follow when replacing a resource's ACL.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DavAclRestrictions {
+    /// The ACL cannot contain deny ACEs.
+    pub grant_only: bool,
+    /// The ACL cannot contain inverted principals.
+    pub no_invert: bool,
+    /// All deny ACEs must precede all grant ACEs.
+    pub deny_before_grant: bool,
+    /// Each listed principal must have an ACE in the ACL.
+    pub required_principals: Vec<DavAclPrincipal>,
+}
+
+/// Metadata advertised for a version resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DavVersion {
+    /// Stable DAV URL of the immutable version resource.
+    pub href: String,
+    /// Optional server-assigned version name.
+    pub name: Option<String>,
+    /// Optional user comment.
+    pub comment: Option<String>,
+    /// Optional display name of the principal that created the version.
+    pub creator_displayname: Option<String>,
+    /// Timestamp at which the version was created.
+    pub modified: Option<SystemTime>,
+    /// Stable URLs of predecessor versions.
+    pub predecessors: Vec<String>,
+}
+
+/// Version history and the current checkout state of a resource.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DavVersionHistory {
+    /// Stable DAV URL of the version-history resource.
+    pub href: String,
+    /// Immutable versions in this history.
+    pub versions: Vec<DavVersion>,
+    /// URL of the checked-in version, if the resource is checked in.
+    pub checked_in: Option<String>,
+    /// URL of the checked-out version, if the resource is checked out.
+    pub checked_out: Option<String>,
 }
 
 impl DavProp {
@@ -729,6 +892,241 @@ where
         credentials: &'a C,
     ) -> FsFuture<'a, (u64, Option<u64>)> {
         notimplemented_fut!("get_quota_at")
+    }
+
+    /// Return the stored ACL for a resource.
+    ///
+    /// Implementations must preserve ACE ordering and inherited/protected ACE
+    /// metadata. The default reports `NotImplemented`.
+    #[allow(unused_variables)]
+    fn get_acl<'a>(&'a self, path: &'a DavPath, credentials: &'a C) -> FsFuture<'a, DavAcl> {
+        notimplemented_fut!("get_acl")
+    }
+
+    /// Replace the stored ACL for a resource.
+    ///
+    /// The handler validates the request representation and advertised ACL
+    /// restrictions. Implementations must preserve protected and inherited
+    /// ACEs, reject conflicts with those ACEs, and persist the update
+    /// atomically. ACL-specific rejection conditions can be reported with
+    /// [`FsError::AclPrecondition`]. The default reports `NotImplemented`.
+    #[allow(unused_variables)]
+    fn set_acl<'a>(
+        &'a self,
+        path: &'a DavPath,
+        acl: DavAcl,
+        credentials: &'a C,
+    ) -> FsFuture<'a, ()> {
+        notimplemented_fut!("set_acl")
+    }
+
+    /// Return the effective privileges of the authenticated user on a resource.
+    ///
+    /// This is distinct from the stored ACL because it includes inherited and
+    /// dynamically determined permissions. The default reports `NotImplemented`.
+    #[allow(unused_variables)]
+    fn current_user_privileges<'a>(
+        &'a self,
+        path: &'a DavPath,
+        credentials: &'a C,
+    ) -> FsFuture<'a, Vec<DavPrivilege>> {
+        notimplemented_fut!("current_user_privileges")
+    }
+
+    /// Return the restrictions clients must follow when setting an ACL.
+    ///
+    /// The default describes an unrestricted ACL.
+    #[allow(unused_variables)]
+    fn acl_restrictions<'a>(
+        &'a self,
+        path: &'a DavPath,
+        credentials: &'a C,
+    ) -> FsFuture<'a, DavAclRestrictions> {
+        Box::pin(async { Ok(DavAclRestrictions::default()) })
+    }
+
+    /// Return the URLs of resources whose ACLs are inherited by `path`.
+    ///
+    /// The default means the resource does not inherit ACL entries.
+    #[allow(unused_variables)]
+    fn inherited_acl_set<'a>(
+        &'a self,
+        path: &'a DavPath,
+        credentials: &'a C,
+    ) -> FsFuture<'a, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Return collections containing principals available for ACLs.
+    ///
+    /// The default means the backend does not expose principal collections.
+    #[allow(unused_variables)]
+    fn principal_collection_set<'a>(
+        &'a self,
+        path: &'a DavPath,
+        credentials: &'a C,
+    ) -> FsFuture<'a, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Find readable collection members that match the authenticated principal.
+    ///
+    /// Exactly one of `principal_property` and `match_self` is set. Returned
+    /// results must be accessible to these credentials and include the
+    /// requested properties on each match. Use a 403 property result when a
+    /// requested property exists but is not readable, rather than reporting it
+    /// as missing.
+    #[allow(unused_variables)]
+    fn principal_match<'a>(
+        &'a self,
+        path: &'a DavPath,
+        principal_property: Option<DavProp>,
+        match_self: bool,
+        requested_properties: Vec<DavProp>,
+        credentials: &'a C,
+    ) -> FsFuture<'a, Vec<DavPrincipalSearchResult>> {
+        notimplemented_fut!("principal_match")
+    }
+
+    /// Search readable principals using one or more property constraints.
+    ///
+    /// `apply_to_principal_collection_set` selects the collections returned by
+    /// `principal_collection_set(path, credentials)` instead of `path`.
+    /// Results must be accessible to these credentials. Use 403 property
+    /// results for requested properties that exist but are not readable.
+    #[allow(unused_variables)]
+    fn principal_property_search<'a>(
+        &'a self,
+        path: &'a DavPath,
+        searches: Vec<DavPrincipalPropertySearch>,
+        requested_properties: Vec<DavProp>,
+        apply_to_principal_collection_set: bool,
+        credentials: &'a C,
+    ) -> FsFuture<'a, Vec<DavPrincipalSearchResult>> {
+        notimplemented_fut!("principal_property_search")
+    }
+
+    /// Return the searchable properties advertised by the
+    /// principal-search-property-set report.
+    #[allow(unused_variables)]
+    fn principal_search_properties<'a>(
+        &'a self,
+        path: &'a DavPath,
+        credentials: &'a C,
+    ) -> FsFuture<'a, Vec<DavPrincipalSearchProperty>> {
+        notimplemented_fut!("principal_search_properties")
+    }
+
+    /// Whether this backend supports the RFC 3744 ACL protocol.
+    ///
+    /// Backends that return `true` must implement `get_acl`, `set_acl`,
+    /// `current_user_privileges`, and the RFC3744 principal report hooks.
+    fn supports_acl(&self) -> bool {
+        false
+    }
+
+    /// Return the DAV URL of the principal that owns a resource.
+    ///
+    /// `Ok(None)` means the resource has no owner. The default reports
+    /// `NotImplemented`.
+    #[allow(unused_variables)]
+    fn owner<'a>(&'a self, path: &'a DavPath, credentials: &'a C) -> FsFuture<'a, Option<String>> {
+        notimplemented_fut!("owner")
+    }
+
+    /// Return alternate descriptive URIs for a principal resource.
+    #[allow(unused_variables)]
+    fn alternate_uri_set<'a>(
+        &'a self,
+        path: &'a DavPath,
+        credentials: &'a C,
+    ) -> FsFuture<'a, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Return the principal URLs that are direct members of this principal.
+    #[allow(unused_variables)]
+    fn group_member_set<'a>(
+        &'a self,
+        path: &'a DavPath,
+        credentials: &'a C,
+    ) -> FsFuture<'a, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Return the groups in which this principal is a direct member.
+    #[allow(unused_variables)]
+    fn group_membership<'a>(
+        &'a self,
+        path: &'a DavPath,
+        credentials: &'a C,
+    ) -> FsFuture<'a, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Make a resource version-controlled and create its initial version history.
+    #[allow(unused_variables)]
+    fn version_control<'a>(&'a self, path: &'a DavPath, credentials: &'a C) -> FsFuture<'a, ()> {
+        notimplemented_fut!("version_control")
+    }
+
+    /// Check out the current checked-in version.
+    ///
+    /// `fork_ok` is true when the client explicitly permits a version-history
+    /// fork. Implementations enforce checkout state and fork constraints.
+    #[allow(unused_variables)]
+    fn checkout<'a>(
+        &'a self,
+        path: &'a DavPath,
+        fork_ok: bool,
+        credentials: &'a C,
+    ) -> FsFuture<'a, ()> {
+        notimplemented_fut!("checkout")
+    }
+
+    /// Check in the working resource and return the new immutable version URL.
+    ///
+    /// `keep_checked_out` preserves a checkout against the newly created
+    /// version; `fork_ok` permits a version-history fork. Implementations
+    /// enforce state transitions and create immutable versions atomically.
+    #[allow(unused_variables)]
+    fn checkin<'a>(
+        &'a self,
+        path: &'a DavPath,
+        keep_checked_out: bool,
+        fork_ok: bool,
+        credentials: &'a C,
+    ) -> FsFuture<'a, String> {
+        notimplemented_fut!("checkin")
+    }
+
+    /// Discard a checkout and restore the last checked-in state.
+    #[allow(unused_variables)]
+    fn uncheckout<'a>(&'a self, path: &'a DavPath, credentials: &'a C) -> FsFuture<'a, ()> {
+        notimplemented_fut!("uncheckout")
+    }
+
+    /// Return the version history containing `path`.
+    ///
+    /// This must succeed for the version-controlled resource and, when they
+    /// are exposed by the backend, its version-history and immutable version
+    /// resources. The handler uses those URLs to generate their DeltaV
+    /// properties.
+    #[allow(unused_variables)]
+    fn version_history<'a>(
+        &'a self,
+        path: &'a DavPath,
+        credentials: &'a C,
+    ) -> FsFuture<'a, DavVersionHistory> {
+        notimplemented_fut!("version_history")
+    }
+
+    /// Whether this backend supports the DeltaV version-control feature.
+    ///
+    /// Backends that return `true` must implement all version-control hooks
+    /// and expose immutable version resources at the URLs they return.
+    fn supports_versioning(&self) -> bool {
+        false
     }
 }
 

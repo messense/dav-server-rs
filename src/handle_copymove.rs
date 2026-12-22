@@ -33,6 +33,7 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
         dest: &'a DavPath,
         depth: Depth,
         multierror: &'a mut MultiError,
+        target_replaced: bool,
     ) -> BoxFuture<'a, DavResult<()>> {
         async move {
             // when doing "COPY /a/b /a/b/c make sure we don't recursively
@@ -41,11 +42,78 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                 return Ok(());
             }
 
+            if !crate::handle_acl::has_privilege(
+                self.fs.as_ref(),
+                source,
+                &self.credentials,
+                &DavPrivilege::Read,
+            )
+            .await?
+            {
+                return add_status(multierror, source, StatusCode::FORBIDDEN).await;
+            }
+
+            let target_meta = match self.fs.symlink_metadata(dest, &self.credentials).await {
+                Ok(meta) => Some(meta),
+                Err(FsError::NotFound) => None,
+                Err(error) => return add_status(multierror, dest, error).await,
+            };
+            let target_exists = target_meta.is_some();
+            if self.fs.supports_acl() {
+                if target_exists || (dest == topdest && target_replaced) {
+                    for privilege in [DavPrivilege::WriteContent, DavPrivilege::WriteProperties] {
+                        if !crate::handle_acl::has_privilege(
+                            self.fs.as_ref(),
+                            dest,
+                            &self.credentials,
+                            &privilege,
+                        )
+                        .await?
+                        {
+                            return add_status(multierror, dest, StatusCode::FORBIDDEN).await;
+                        }
+                    }
+                } else {
+                    let parent = dest.parent();
+                    if !crate::handle_acl::has_privilege(
+                        self.fs.as_ref(),
+                        &parent,
+                        &self.credentials,
+                        &DavPrivilege::Bind,
+                    )
+                    .await?
+                    {
+                        return add_status(multierror, dest, StatusCode::FORBIDDEN).await;
+                    }
+                }
+            }
+
             // source must exist.
             let meta = match self.fs.metadata(source, &self.credentials).await {
                 Err(e) => return add_status(multierror, source, e).await,
                 Ok(m) => m,
             };
+            let preserve_destination_collection = target_meta
+                .as_ref()
+                .is_some_and(|target| target.is_dir() && meta.is_dir());
+            if target_meta
+                .as_ref()
+                .is_some_and(|target| target.is_dir() != meta.is_dir())
+                && let Err(error) = self
+                    .delete_items(
+                        multierror,
+                        Depth::Infinity,
+                        target_meta.unwrap(),
+                        dest,
+                        crate::handle_delete::DeleteAclRequirement::ReplaceTarget,
+                    )
+                    .await
+            {
+                return match error {
+                    DavError::Status(_) => Ok(()),
+                    error => Err(error),
+                };
+            }
 
             // if it's a file we can overwrite it.
             if !meta.is_dir() {
@@ -60,7 +128,12 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
 
             // The file system may copy the whole collection at once, unless the
             // destination is inside it.
-            if depth == Depth::Infinity && !topdest.as_bytes().starts_with(source.as_bytes()) {
+            // TODO: support copy_tree for ACL
+            if depth == Depth::Infinity
+                && !topdest.as_bytes().starts_with(source.as_bytes())
+                && !self.fs.supports_acl()
+                && !self.fs.supports_versioning()
+            {
                 match self.fs.copy_tree(source, dest, &self.credentials).await {
                     Ok(()) => return Ok(()),
                     Err(FsError::NotImplemented) => {}
@@ -101,6 +174,7 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
             // If we encounter errors, just print them, and keep going.
             // Last seen error is returned from function.
             let mut retval = Ok::<_, DavError>(());
+            let mut source_names = Vec::new();
             while let Some(dirent) = entries.next().await {
                 let dirent = match dirent {
                     Ok(dirent) => dirent,
@@ -113,6 +187,7 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                     Err(e) => return add_status(multierror, source, e).await,
                 };
                 let name = dirent.name();
+                source_names.push(name.to_vec());
                 let mut nsrc = source.clone();
                 let mut ndest = dest.clone();
                 nsrc.push_segment(&name);
@@ -124,10 +199,59 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                 }
                 // recurse.
                 if let Err(e) = self
-                    .do_copy(&nsrc, topdest, &ndest, depth, multierror)
+                    .do_copy(&nsrc, topdest, &ndest, depth, multierror, false)
                     .await
                 {
                     retval = Err(e);
+                }
+            }
+
+            if preserve_destination_collection {
+                let mut entries = match self
+                    .fs
+                    .read_dir(dest, ReadDirMeta::DataSymlink, &self.credentials)
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(error) => return add_status(multierror, dest, error).await,
+                };
+                while let Some(dirent) = entries.next().await {
+                    let dirent = match dirent {
+                        Ok(dirent) => dirent,
+                        Err(error) => {
+                            retval = add_status(multierror, dest, error).await;
+                            continue;
+                        }
+                    };
+                    let name = dirent.name();
+                    if source_names.iter().any(|source_name| source_name == &name) {
+                        continue;
+                    }
+                    let mut target_path = dest.clone();
+                    target_path.push_segment(&name);
+                    let meta = match dirent.metadata().await {
+                        Ok(meta) => meta,
+                        Err(error) => {
+                            retval = add_status(multierror, &target_path, error).await;
+                            continue;
+                        }
+                    };
+                    target_path.add_slash_if(meta.is_dir());
+                    if let Err(error) = self
+                        .delete_items(
+                            multierror,
+                            Depth::Infinity,
+                            meta,
+                            &target_path,
+                            crate::handle_delete::DeleteAclRequirement::Unbind,
+                        )
+                        .await
+                    {
+                        match error {
+                            DavError::Status(_) => retval = Err(error),
+                            _ => return Err(error),
+                        }
+                    }
                 }
             }
 
@@ -183,7 +307,6 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
             Some(dest) => DavPath::from_str_and_prefix(&dest.0, &self.prefix)?,
             None => return Err(StatusCode::BAD_REQUEST.into()),
         };
-
         // for MOVE, tread with care- if the path ends in "/" but it actually
         // is a symlink, we want to move the symlink, not what it points to.
         let mut path = self.path(req);
@@ -226,6 +349,85 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
         let exists = dmeta.is_ok();
         if !overwrite && exists {
             return Err(StatusCode::PRECONDITION_FAILED.into());
+        }
+        if method == DavMethod::Copy {
+            if exists {
+                for privilege in [DavPrivilege::WriteContent, DavPrivilege::WriteProperties] {
+                    if !crate::handle_acl::has_privilege(
+                        self.fs.as_ref(),
+                        &dest,
+                        &self.credentials,
+                        &privilege,
+                    )
+                    .await?
+                    {
+                        return crate::handle_acl::need_privileges_response(
+                            &self.dav_prefix,
+                            &dest,
+                            &privilege,
+                        );
+                    }
+                }
+            } else if !crate::handle_acl::has_privilege(
+                self.fs.as_ref(),
+                &dest.parent(),
+                &self.credentials,
+                &DavPrivilege::Bind,
+            )
+            .await?
+            {
+                return crate::handle_acl::need_privileges_response(
+                    &self.dav_prefix,
+                    &dest.parent(),
+                    &DavPrivilege::Bind,
+                );
+            }
+        } else {
+            let source_parent = self.path(req).parent();
+            if !crate::handle_acl::has_privilege(
+                self.fs.as_ref(),
+                &source_parent,
+                &self.credentials,
+                &DavPrivilege::Unbind,
+            )
+            .await?
+            {
+                return crate::handle_acl::need_privileges_response(
+                    &self.dav_prefix,
+                    &source_parent,
+                    &DavPrivilege::Unbind,
+                );
+            }
+            if !crate::handle_acl::has_privilege(
+                self.fs.as_ref(),
+                &dest.parent(),
+                &self.credentials,
+                &DavPrivilege::Bind,
+            )
+            .await?
+            {
+                return crate::handle_acl::need_privileges_response(
+                    &self.dav_prefix,
+                    &dest.parent(),
+                    &DavPrivilege::Bind,
+                );
+            }
+            if overwrite
+                && exists
+                && !crate::handle_acl::has_privilege(
+                    self.fs.as_ref(),
+                    &dest.parent(),
+                    &self.credentials,
+                    &DavPrivilege::Unbind,
+                )
+                .await?
+            {
+                return crate::handle_acl::need_privileges_response(
+                    &self.dav_prefix,
+                    &dest.parent(),
+                    &DavPrivilege::Unbind,
+                );
+            }
         }
 
         // check if source == dest
@@ -305,10 +507,29 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                 }
 
                 // see if we need to delete the destination first.
-                if overwrite && exists && (depth != Depth::Zero || dest_is_file) {
+                let destination_type_matches = dmeta
+                    .as_ref()
+                    .is_ok_and(|destination_meta| destination_meta.is_dir() == meta.is_dir());
+                let replace_destination = overwrite
+                    && exists
+                    && (method == DavMethod::Move
+                        || !destination_type_matches
+                        || !self.fs.supports_versioning());
+                if replace_destination && (depth != Depth::Zero || dest_is_file) {
                     trace!("handle_copymove: deleting destination {dest}");
+                    let acl_requirement = if method == DavMethod::Copy {
+                        crate::handle_delete::DeleteAclRequirement::ReplaceTarget
+                    } else {
+                        crate::handle_delete::DeleteAclRequirement::Unbind
+                    };
                     if self
-                        .delete_items(&mut multierror, Depth::Infinity, dmeta.unwrap(), &dest)
+                        .delete_items(
+                            &mut multierror,
+                            Depth::Infinity,
+                            dmeta.unwrap(),
+                            &dest,
+                            acl_requirement,
+                        )
                         .await
                         .is_err()
                     {
@@ -323,7 +544,14 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
                 // COPY or MOVE.
                 if method == DavMethod::Copy {
                     if self
-                        .do_copy(&path, &dest, &dest, depth, &mut multierror)
+                        .do_copy(
+                            &path,
+                            &dest,
+                            &dest,
+                            depth,
+                            &mut multierror,
+                            replace_destination,
+                        )
                         .await
                         .is_ok()
                     {
