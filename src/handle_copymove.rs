@@ -233,6 +233,11 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
             return Err(StatusCode::FORBIDDEN.into());
         }
 
+        // Overwriting a collection that contains the source would delete the source first.
+        if is_inside(&path, &dest) {
+            return Err(StatusCode::FORBIDDEN.into());
+        }
+
         // check If and If-* headers for source URL
         let tokens = match if_match_get_tokens(
             req,
@@ -354,4 +359,12 @@ impl<C: Clone + Send + Sync + 'static> DavInner<C> {
 
         multi_error(req_path, Some(dest_path), dav_prefix, items).await
     }
+}
+
+fn is_inside(path: &DavPath, collection: &DavPath) -> bool {
+    let collection = collection.as_bytes();
+    let collection = collection.strip_suffix(b"/").unwrap_or(collection);
+    path.as_bytes()
+        .strip_prefix(collection)
+        .is_some_and(|rest| rest.starts_with(b"/"))
 }
